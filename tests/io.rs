@@ -427,6 +427,60 @@ fn previous_chapter_track_media_data_is_removed() {
     assert_eq!(tag.chapter_track(), chapters);
 }
 
+fn review_set32(data: &mut [u8], pos: usize, value: u32) {
+    data[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn review_fnv(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[test]
+fn review_zero_size_chapter_chunk_outside_mdat() {
+    let target_file = use_sample_file("files/sample-chaptered.m4a", "target/review_zero_chunk.m4a");
+    let mut data = fs::read(target_file).unwrap();
+    // chapter track: its single chunk holds no samples and has offset 0
+    review_set32(&mut data, 5301, 0);
+    review_set32(&mut data, 5357, 0);
+    fs::write(target_file, data).unwrap();
+
+    let mut tag = Userdata::default();
+    tag.chapter_track_mut().push(Chapter::new(Duration::ZERO, "new"));
+    tag.write_to_path(target_file).expect("REVIEW_ZERO_CHUNK write failed");
+    assert_eq!(read_tag(target_file).chapter_track(), [Chapter::new(Duration::ZERO, "new")]);
+}
+
+#[test]
+fn review_single_mdat_output_hash() {
+    let files = [
+        "files/sample-chaptered.m4a",
+        "files/sample.m4a",
+        "files/sample-64.mp4",
+        "files/sample-multi-track.3gp",
+    ];
+    let mut hashes = Vec::new();
+    for (i, in_file) in files.iter().enumerate() {
+        let target_file = format!("target/review_hash_{i}.m4a");
+        use_sample_file(in_file, &target_file);
+        for title in ["one", "two"] {
+            let mut tag = read_tag(&target_file);
+            tag.set_title(title);
+            *tag.chapter_track_mut() = vec![
+                Chapter::new(Duration::ZERO, "Prologue"),
+                Chapter::new(Duration::from_millis(100), title),
+            ];
+            write_tag(&tag, &target_file);
+        }
+        hashes.push(format!("{in_file}={:016x}", review_fnv(&fs::read(&target_file).unwrap())));
+    }
+    panic!("REVIEW_HASHES {hashes:?}");
+}
+
 #[test]
 fn bench() {
     let Some(in_file) = std::env::args().skip_while(|a| a != "bench").nth(1) else {
