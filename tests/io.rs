@@ -525,6 +525,152 @@ fn rewrite_chapter_track_leading_empty_mdat() {
     assert_eq!(fourccs, ["ftyp", "mdat", "mdat", "moov"]);
 }
 
+fn review_be32(data: &[u8], pos: usize) -> u32 {
+    u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap())
+}
+
+fn review_set32(data: &mut [u8], pos: usize, value: u32) {
+    data[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn review_mdat(content: &[u8]) -> Vec<u8> {
+    let mut atom = ((content.len() + 8) as u32).to_be_bytes().to_vec();
+    atom.extend_from_slice(b"mdat");
+    atom.extend_from_slice(content);
+    atom
+}
+
+/// The bytes the first stco of the moov atom (the audio track) points at.
+fn review_audio_chunk(data: &[u8], len: usize) -> Vec<u8> {
+    let mut pos = 0;
+    while &data[pos + 4..pos + 8] != b"moov" {
+        pos += review_be32(data, pos) as usize;
+    }
+    let moov = &data[pos..pos + review_be32(data, pos) as usize];
+    let stco = pos + moov.windows(4).position(|w| w == b"stco").unwrap();
+    let offset = review_be32(data, stco + 12) as usize;
+    data[offset..offset + len].to_vec()
+}
+
+fn review_fnv(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[test]
+fn review_audio_in_later_mdat_after_removal() {
+    let target_file = use_sample_file("files/sample-chaptered.m4a", "target/review_split2.m4a");
+    let mut data = fs::read(target_file).unwrap();
+    let audio = data[116..4045].to_vec();
+    assert_eq!(review_be32(&data, 4756), 116);
+    review_set32(&mut data, 4756, 124);
+    let out = [
+        &data[..36],
+        review_mdat(&data[44..116]).as_slice(),
+        review_mdat(&data[116..4045]).as_slice(),
+        &data[4045..],
+    ]
+    .concat();
+    fs::write(target_file, out).unwrap();
+    assert_eq!(review_audio_chunk(&fs::read(target_file).unwrap(), audio.len()), audio);
+
+    rewrite_chapter_track(target_file);
+    assert_eq!(review_audio_chunk(&fs::read(target_file).unwrap(), audio.len()), audio);
+}
+
+#[test]
+fn review_chapter_chunks_in_three_mdats() {
+    let target_file = use_sample_file("files/sample-chaptered.m4a", "target/review_split3.m4a");
+    let data = fs::read(target_file).unwrap();
+    let audio = data[116..4045].to_vec();
+    let mut moov = data[4045..].to_vec();
+    let m = |p: usize| p - 4045;
+    assert_eq!(&moov[m(5285)..m(5289)], b"stsc");
+    review_set32(&mut moov, m(5301), 1);
+    assert_eq!(&moov[m(5345)..m(5349)], b"stco");
+    review_set32(&mut moov, m(5353), 3);
+    review_set32(&mut moov, m(5357), 44);
+    // grow moov, trak, mdia, minf, stbl and stco by two chunk offsets
+    for p in [4045, 4814, 4950, 5038, 5158, 5341] {
+        let len = review_be32(&moov, m(p));
+        review_set32(&mut moov, m(p), len + 8);
+    }
+    review_set32(&mut moov, m(4756), 132);
+    let moov = [
+        &moov[..m(5361)],
+        76u32.to_be_bytes().as_slice(),
+        106u32.to_be_bytes().as_slice(),
+        &moov[m(5361)..],
+    ]
+    .concat();
+    let out = [
+        &data[..36],
+        review_mdat(&data[44..68]).as_slice(),
+        review_mdat(&data[68..90]).as_slice(),
+        review_mdat(&data[90..4045]).as_slice(),
+        moov.as_slice(),
+    ]
+    .concat();
+    fs::write(target_file, out).unwrap();
+    assert_eq!(review_audio_chunk(&fs::read(target_file).unwrap(), audio.len()), audio);
+    assert_eq!(read_tag(target_file).chapter_track().len(), 3);
+
+    rewrite_chapter_track(target_file);
+    assert_eq!(review_audio_chunk(&fs::read(target_file).unwrap(), audio.len()), audio);
+    let atoms = assert_top_level_atoms_fit(target_file);
+    let sizes: Vec<_> = atoms.iter().map(|(f, l)| format!("{f}:{l}")).collect();
+    println!("REVIEW_SPLIT3_ATOMS {sizes:?}");
+    assert_eq!(&sizes[2..4], ["mdat:8", "mdat:8"]);
+
+    rewrite_chapter_track(target_file);
+    assert_eq!(review_audio_chunk(&fs::read(target_file).unwrap(), audio.len()), audio);
+}
+
+#[test]
+fn review_zero_size_chapter_chunk_outside_mdat() {
+    let target_file = use_sample_file("files/sample-chaptered.m4a", "target/review_zero_chunk.m4a");
+    let mut data = fs::read(target_file).unwrap();
+    // chapter track: its single chunk holds no samples and has offset 0
+    review_set32(&mut data, 5301, 0);
+    review_set32(&mut data, 5357, 0);
+    fs::write(target_file, data).unwrap();
+
+    let mut tag = Userdata::default();
+    tag.chapter_track_mut().push(Chapter::new(Duration::ZERO, "new"));
+    tag.write_to_path(target_file).expect("REVIEW_ZERO_CHUNK write failed");
+    assert_top_level_atoms_fit(target_file);
+}
+
+#[test]
+fn review_single_mdat_output_hash() {
+    let files = [
+        "files/sample-chaptered.m4a",
+        "files/sample.m4a",
+        "files/sample-64.mp4",
+        "files/sample-multi-track.3gp",
+    ];
+    let mut hashes = Vec::new();
+    for (i, in_file) in files.iter().enumerate() {
+        let target_file = format!("target/review_hash_{i}.m4a");
+        use_sample_file(in_file, &target_file);
+        for title in ["one", "two"] {
+            let mut tag = read_tag(&target_file);
+            tag.set_title(title);
+            *tag.chapter_track_mut() = vec![
+                Chapter::new(Duration::ZERO, "Prologue"),
+                Chapter::new(Duration::from_millis(100), title),
+            ];
+            write_tag(&tag, &target_file);
+        }
+        hashes.push(format!("{in_file}={:016x}", review_fnv(&fs::read(&target_file).unwrap())));
+    }
+    panic!("REVIEW_HASHES {hashes:?}");
+}
+
 #[test]
 fn bench() {
     let Some(in_file) = std::env::args().skip_while(|a| a != "bench").nth(1) else {
