@@ -1099,7 +1099,7 @@ fn update_userdata<'a>(
                             "Chapter track chunk is not contained in a single media data (mdat)",
                         ));
                     };
-                    len_diffs[idx] += c.len_diff();
+                    len_diffs[append_idx] += c.len_diff();
                 }
                 Change::AppendMdat(..) => len_diffs[append_idx] += c.len_diff(),
                 _ => (),
