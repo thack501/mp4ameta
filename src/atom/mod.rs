@@ -945,8 +945,13 @@ fn update_userdata<'a>(
         // New chapter media data is always appended to the last mdat atom. Only changes before the
         // first `AppendMdat` shift chunk offsets, so appending to an earlier mdat atom would leave
         // the offsets of chunks in later mdat atoms unshifted.
-        let append_idx = mdat_bounds.len() - 1;
-        let chunk_offsets = vec![mdat_bounds[append_idx].end()];
+        let Some(last_mdat) = mdat_bounds.last() else {
+            return Err(crate::Error::new(
+                crate::ErrorKind::AtomNotFound(MEDIA_DATA),
+                "Missing necessary data, no media data (mdat) atom found",
+            ));
+        };
+        let chunk_offsets = vec![last_mdat.end()];
         let mut sample_sizes = Vec::with_capacity(userdata.chapter_track.len());
         let mut time_to_samples = Vec::with_capacity(userdata.chapter_track.len());
         let mut chapters_iter = userdata.chapter_track.iter().peekable();
@@ -1082,13 +1087,16 @@ fn update_userdata<'a>(
         }
 
         if !new_chapter_media_data.is_empty() {
-            changes.push(Change::AppendMdat(mdat_bounds[append_idx].end(), new_chapter_media_data));
+            changes.push(Change::AppendMdat(last_mdat.end(), new_chapter_media_data));
         }
 
         // Apply every length change to the mdat atom that actually contains the affected bytes.
+        let append_idx = mdat_bounds.len() - 1;
         let mut len_diffs = vec![0; mdat_bounds.len()];
         for c in changes.iter() {
             match c {
+                // an empty chunk has nothing to remove, its offset may lie outside every mdat atom
+                Change::RemoveMdat(_, 0) => (),
                 Change::RemoveMdat(pos, len) => {
                     let Some(idx) = mdat_bounds
                         .iter()
@@ -1096,12 +1104,13 @@ fn update_userdata<'a>(
                     else {
                         return Err(crate::Error::new(
                             ErrorKind::InvalidSampleTable,
-                            "Chapter track chunk is not contained in a single media data (mdat)",
+                            "Chapter track chunk is not contained in a single media data (mdat) atom",
                         ));
                     };
                     len_diffs[idx] += c.len_diff();
                 }
                 Change::AppendMdat(..) => len_diffs[append_idx] += c.len_diff(),
+                // no other changes are pushed before this point
                 _ => (),
             }
         }
