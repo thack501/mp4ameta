@@ -427,6 +427,104 @@ fn previous_chapter_track_media_data_is_removed() {
     assert_eq!(tag.chapter_track(), chapters);
 }
 
+/// Assert that the top level atom sizes add up to exactly the length of the file.
+#[track_caller]
+fn assert_top_level_atoms_fit(target_file: &str) -> Vec<(String, usize)> {
+    let data = fs::read(target_file).unwrap();
+    let mut atoms = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        assert!(pos + 8 <= data.len(), "atom head at {pos} overruns file of {} bytes", data.len());
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let fourcc = String::from_utf8_lossy(&data[pos + 4..pos + 8]).into_owned();
+        assert!(len >= 8, "atom `{fourcc}` at {pos} has invalid size {len}");
+        assert!(
+            pos + len <= data.len(),
+            "atom `{fourcc}` at {pos} with size {len} overruns file of {} bytes",
+            data.len(),
+        );
+        atoms.push((fourcc, len));
+        pos += len;
+    }
+    atoms
+}
+
+/// Rewrite the chapter track and a text field of a file that already contains a chapter track,
+/// and assert that the result is still valid.
+#[track_caller]
+fn rewrite_chapter_track(target_file: &str) {
+    let mut tag = read_tag(target_file);
+    tag.set_title("rewritten");
+    *tag.chapter_track_mut() = vec![
+        Chapter::new(Duration::ZERO, "Prologue"),
+        Chapter::new(Duration::from_secs(90), "Part one"),
+        Chapter::new(Duration::from_secs(1800), "Epilogue"),
+    ];
+    write_tag(&tag, target_file);
+
+    assert_top_level_atoms_fit(target_file);
+
+    let tag = read_tag(target_file);
+    assert_eq!(tag.title(), Some("rewritten"));
+    assert_eq!(
+        tag.chapter_track(),
+        [
+            Chapter::new(Duration::ZERO, "Prologue"),
+            Chapter::new(Duration::from_secs(90), "Part one"),
+            Chapter::new(Duration::from_secs(1800), "Epilogue"),
+        ],
+    );
+}
+
+#[test]
+fn rewrite_chapter_track_single_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_single_mdat.m4a");
+
+    rewrite_chapter_track(target_file);
+
+    let atoms = assert_top_level_atoms_fit(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "free", "mdat", "moov"]);
+}
+
+#[test]
+fn rewrite_chapter_track_trailing_empty_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_trailing_empty_mdat.m4a");
+
+    // insert an empty mdat between the data mdat and the moov atom
+    let data = fs::read(target_file).unwrap();
+    let moov_pos = 28 + 8 + 4009;
+    assert_eq!(&data[moov_pos + 4..moov_pos + 8], b"moov");
+    let empty_mdat = [0, 0, 0, 8, b'm', b'd', b'a', b't'];
+    fs::write(target_file, [&data[..moov_pos], &empty_mdat, &data[moov_pos..]].concat()).unwrap();
+
+    rewrite_chapter_track(target_file);
+
+    let atoms = assert_top_level_atoms_fit(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "free", "mdat", "mdat", "moov"]);
+}
+
+#[test]
+fn rewrite_chapter_track_leading_empty_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_leading_empty_mdat.m4a");
+
+    // turn the free atom in front of the data mdat into an empty mdat, this keeps all offsets valid
+    let mut data = fs::read(target_file).unwrap();
+    assert_eq!(&data[28..36], [0, 0, 0, 8, b'f', b'r', b'e', b'e']);
+    data[32..36].copy_from_slice(b"mdat");
+    fs::write(target_file, data).unwrap();
+
+    rewrite_chapter_track(target_file);
+
+    let atoms = assert_top_level_atoms_fit(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "mdat", "mdat", "moov"]);
+}
+
 #[test]
 fn bench() {
     let Some(in_file) = std::env::args().skip_while(|a| a != "bench").nth(1) else {
