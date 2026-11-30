@@ -1082,10 +1082,7 @@ fn update_userdata<'a>(
         }
 
         if !new_chapter_media_data.is_empty() {
-            changes.push(Change::AppendMdat(
-                mdat_bounds[append_idx].end(),
-                new_chapter_media_data,
-            ));
+            changes.push(Change::AppendMdat(mdat_bounds[append_idx].end(), new_chapter_media_data));
         }
 
         // Apply every length change to the mdat atom that actually contains the affected bytes.
